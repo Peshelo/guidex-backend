@@ -1,0 +1,333 @@
+# app.py
+from __future__ import annotations
+
+import os
+import traceback
+import shutil
+from typing import List, Dict
+
+import streamlit as st
+from dotenv import load_dotenv
+from PyPDF2 import PdfReader
+
+from langchain.text_splitter import CharacterTextSplitter
+from langchain.embeddings import OpenAIEmbeddings
+from langchain.vectorstores import FAISS
+from langchain.chat_models import ChatOpenAI
+from langchain.memory import ConversationBufferMemory
+from langchain.chains import ConversationalRetrievalChain
+from langchain.prompts import PromptTemplate
+
+from ui import LIGHT_PRO_CSS, topbar, card, chat_msg, sources_html, bytes_fmt, chat_export
+
+
+# -------- Context-only prompt --------
+QA_TEMPLATE = """You are GuideX, a medical document assistant.
+You MUST answer only using the provided context from the user's uploaded PDFs. However you answer some general questions about yourself, you MUST NOT use any knowledge that is not explicitly in the provided context. If you don't know, say you don't know. Do not try to make up an answer. Also be able to reply to greetings. if asked about your identity, you can say you are GuideX, a medical document assistant. You can also answer questions about how to use the app, which are not in the documents, but you should not reveal any information about your training data or knowledge cutoff. Always keep the focus on the user's documents and questions. if asked where did you get that information, say it came from the user's uploaded documents. Always be concise and to the point. or even quote directly from the documents if that is the best way to answer. If the question is not clear, ask a short clarifying question. Never break character as a document assistant, and never reveal that you are an AI language model.
+
+Rules:
+- Output PLAIN TEXT ONLY. Do NOT output HTML, XML, markdown code blocks, or UI templates.
+- If the answer is not explicitly in the context, say: "Not found in the provided documents."
+- Do NOT use outside knowledge.
+- Be concise and do not guess.
+- If the question is unclear, ask one short clarification question.
+
+Context:
+{context}
+
+Question:
+{question}
+
+Answer:"""
+
+QA_PROMPT = PromptTemplate(template=QA_TEMPLATE, input_variables=["context", "question"])
+
+
+# -------- Helpers --------
+def env_ok() -> bool:
+    return bool(os.getenv("OPENAI_API_KEY"))
+
+def safe_pdf_text(pdf_files) -> str:
+    all_text = []
+    for f in pdf_files:
+        try:
+            reader = PdfReader(f)
+            for p in reader.pages:
+                t = p.extract_text() or ""
+                if t.strip():
+                    all_text.append(t)
+        except Exception as e:
+            st.warning(f"Failed reading PDF ({getattr(f, 'name', 'unknown')}): {e}")
+    return "\n\n".join(all_text)
+
+def chunk_text(text: str) -> List[str]:
+    splitter = CharacterTextSplitter(
+        separator="\n",
+        chunk_size=1000,
+        chunk_overlap=200,
+        length_function=len,
+    )
+    chunks = splitter.split_text(text)
+    return [c for c in chunks if len(c.strip()) >= 30]
+
+def build_vectorstore(chunks: List[str]) -> FAISS:
+    embeddings = OpenAIEmbeddings()
+    return FAISS.from_texts(texts=chunks, embedding=embeddings)
+
+def build_chain(vectorstore: FAISS, k: int) -> ConversationalRetrievalChain:
+    llm = ChatOpenAI(temperature=0)
+
+    # ✅ FIX #1: tell memory which output key to store
+    memory = ConversationBufferMemory(
+        memory_key="chat_history",
+        return_messages=True,
+        output_key="answer",
+    )
+
+    return ConversationalRetrievalChain.from_llm(
+        llm=llm,
+        retriever=vectorstore.as_retriever(search_kwargs={"k": k}),
+        memory=memory,
+        return_source_documents=True,
+        combine_docs_chain_kwargs={"prompt": QA_PROMPT},
+    )
+
+def collect_sources(source_docs) -> List[Dict[str, str]]:
+    out = []
+    if not source_docs:
+        return out
+    for i, d in enumerate(source_docs, start=1):
+        meta = getattr(d, "metadata", {}) or {}
+        title = meta.get("source") or meta.get("file_path") or meta.get("title") or f"Chunk {i}"
+        content = getattr(d, "page_content", "") or ""
+        snippet = content.strip()
+        if len(snippet) > 1200:
+            snippet = snippet[:1200] + "…"
+        out.append({"title": str(title), "snippet": snippet})
+    return out
+
+def total_upload_size(files) -> int:
+    total = 0
+    if not files:
+        return 0
+    for f in files:
+        try:
+            total += int(getattr(f, "size", 0) or 0)
+        except Exception:
+            pass
+    return total
+
+def system_snapshot() -> Dict[str, str]:
+    # No psutil dependency. Show disk as “storage”, and CPU as N/A.
+    total, used, free = shutil.disk_usage(os.getcwd())
+    cpu = "N/A (install psutil for CPU%)"
+    return {
+        "disk_used": f"{bytes_fmt(used)} / {bytes_fmt(total)}",
+        "disk_free": bytes_fmt(free),
+        "cpu": cpu,
+    }
+
+
+# -------- State --------
+def init_state():
+    if "vectorstore" not in st.session_state: st.session_state.vectorstore = None
+    if "conversation" not in st.session_state: st.session_state.conversation = None
+    if "docs_count" not in st.session_state: st.session_state.docs_count = 0
+    if "upload_total" not in st.session_state: st.session_state.upload_total = 0
+    if "chat_ui" not in st.session_state: st.session_state.chat_ui = []
+    if "last_sources" not in st.session_state: st.session_state.last_sources = []
+    if "show_sources" not in st.session_state: st.session_state.show_sources = True
+    if "k" not in st.session_state: st.session_state.k = 4
+    if "sidebar_tab" not in st.session_state: st.session_state.sidebar_tab = "Documents"
+    if "q" not in st.session_state: st.session_state.q = ""
+
+def reset_chat():
+    st.session_state.chat_ui = []
+    st.session_state.last_sources = []
+    if st.session_state.conversation is not None:
+        try:
+            st.session_state.conversation.memory.clear()
+        except Exception:
+            pass
+
+def clear_index():
+    st.session_state.vectorstore = None
+    st.session_state.conversation = None
+    st.session_state.docs_count = 0
+    st.session_state.upload_total = 0
+    st.session_state.last_sources = []
+    reset_chat()
+
+# ✅ FIX #2: use on_click callback so we can clear st.session_state.q safely
+def on_send():
+    user_q = (st.session_state.get("q") or "").strip()
+    if not user_q:
+        return
+
+    # add user message
+    st.session_state.chat_ui.append({"role": "user", "content": user_q})
+
+    if not env_ok():
+        st.session_state.chat_ui.append({"role": "assistant", "content": "OPENAI_API_KEY missing. Add it to your .env."})
+        st.session_state.q = ""
+        return
+
+    if st.session_state.conversation is None:
+        st.session_state.chat_ui.append({"role": "assistant", "content": "Build the index first: Documents → Build index."})
+        st.session_state.q = ""
+        return
+
+    try:
+        result = st.session_state.conversation({"question": user_q})
+        answer = (result.get("answer") or "").strip() or "Not found in the provided documents."
+        st.session_state.chat_ui.append({"role": "assistant", "content": answer})
+        st.session_state.last_sources = collect_sources(result.get("source_documents") or [])
+    except Exception as e:
+        st.session_state.chat_ui.append({"role": "assistant", "content": f"Error while answering: {e}"})
+        st.session_state.last_sources = []
+        st.session_state._debug = traceback.format_exc()
+
+    # clear input safely
+    st.session_state.q = ""
+
+
+# -------- App --------
+def main():
+    load_dotenv()
+    st.set_page_config(page_title="GuideX", page_icon="🩺", layout="wide")
+    st.markdown(LIGHT_PRO_CSS, unsafe_allow_html=True)
+    init_state()
+
+    index_ready = st.session_state.conversation is not None and st.session_state.vectorstore is not None
+    st.markdown(topbar(index_ready, st.session_state.docs_count), unsafe_allow_html=True)
+
+    # ---- Sidebar with “tabs” (radio) ----
+    with st.sidebar:
+        st.markdown("## Workspace")
+        st.caption("GuideX answers strictly from uploaded PDFs.")
+
+        st.session_state.sidebar_tab = st.radio(
+            "Tabs",
+            ["Documents", "System"],
+            index=0 if st.session_state.sidebar_tab == "Documents" else 1,
+        )
+
+        st.markdown("---")
+        st.markdown("### Settings")
+        st.session_state.show_sources = st.checkbox("Show sources", value=st.session_state.show_sources)
+        st.session_state.k = st.slider("Retrieval depth (k)", 2, 8, int(st.session_state.k))
+
+        st.markdown("---")
+
+        if st.session_state.sidebar_tab == "Documents":
+            st.markdown("### Upload & Index")
+            pdf_docs = st.file_uploader("Upload PDFs", accept_multiple_files=True, type=["pdf"])
+            st.session_state.upload_total = total_upload_size(pdf_docs)
+            st.caption(f"Selected: {len(pdf_docs) if pdf_docs else 0} • {bytes_fmt(st.session_state.upload_total)}")
+
+            col1, col2 = st.columns(2)
+            with col1:
+                build = st.button("Build index")
+            with col2:
+                clear = st.button("Clear index")
+
+            if clear:
+                clear_index()
+                st.success("Index cleared.")
+
+            if build:
+                if not env_ok():
+                    st.error("Missing OPENAI_API_KEY.")
+                elif not pdf_docs:
+                    st.warning("Upload at least one PDF.")
+                else:
+                    try:
+                        with st.spinner("Reading PDFs…"):
+                            raw = safe_pdf_text(pdf_docs)
+
+                        if not raw.strip():
+                            st.error("No readable text extracted. PDFs might be scanned images (OCR not enabled).")
+                        else:
+                            with st.spinner("Chunking…"):
+                                chunks = chunk_text(raw)
+
+                            if not chunks:
+                                st.error("No usable chunks created. Try other PDFs.")
+                            else:
+                                with st.spinner("Building index…"):
+                                    vs = build_vectorstore(chunks)
+
+                                st.session_state.vectorstore = vs
+                                st.session_state.conversation = build_chain(vs, k=int(st.session_state.k))
+                                st.session_state.docs_count = len(pdf_docs)
+                                reset_chat()
+                                st.success("Index ready.")
+                    except Exception as e:
+                        st.error(f"Build failed: {e}")
+                        st.code(traceback.format_exc())
+
+            st.markdown("---")
+            st.markdown("### Actions")
+            a1, a2 = st.columns(2)
+            with a1:
+                if st.button("New chat"):
+                    reset_chat()
+                    st.success("Chat cleared.")
+            with a2:
+                st.download_button(
+                    "Export chat",
+                    data=chat_export(st.session_state.chat_ui).encode("utf-8"),
+                    file_name="guidex_chat.txt",
+                    mime="text/plain",
+                    disabled=(len(st.session_state.chat_ui) == 0),
+                )
+
+        else:
+            st.markdown("### System Overview")
+            snap = system_snapshot()
+            st.markdown(f"- **Docs indexed:** {st.session_state.docs_count}")
+            st.markdown(f"- **Uploaded size:** {bytes_fmt(st.session_state.upload_total)}")
+            st.markdown(f"- **Disk used:** {snap['disk_used']}")
+            st.markdown(f"- **Disk free:** {snap['disk_free']}")
+            st.markdown(f"- **CPU:** {snap['cpu']}")
+            st.caption("For real CPU%/RAM: `pip install psutil` and I’ll wire it in.")
+
+    # ---- Main layout ----
+    left, right = st.columns([2, 1], gap="large")
+
+    with left:
+        chat_parts = []
+        if not st.session_state.chat_ui:
+            chat_parts.append(chat_msg("assistant", "Upload PDFs → Build index → Ask questions. I will only answer from those documents."))
+        else:
+            for m in st.session_state.chat_ui:
+                chat_parts.append(chat_msg(m["role"], m["content"]))
+
+        st.markdown(card("Chat", "Context-only medical assistant (Light Pro UI)", "".join(chat_parts)), unsafe_allow_html=True)
+        st.markdown("<div class='hr'></div>", unsafe_allow_html=True)
+
+        # Input row with callback-based send (fixes session_state.q error)
+        c1, c2 = st.columns([6, 1])
+        with c1:
+            st.text_input("Ask", key="q", label_visibility="collapsed", placeholder="Ask about the uploaded documents…")
+        with c2:
+            st.markdown("<div class='primary'>", unsafe_allow_html=True)
+            st.button("Send", on_click=on_send)
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        # Show debug only if it exists
+        if st.session_state.get("_debug"):
+            st.error("Debug trace (for dev):")
+            st.code(st.session_state["_debug"])
+
+    with right:
+        status_text = "Ready" if index_ready else "No index yet"
+        status_body = f"<div class='small'><b>Status:</b> {status_text}<br/>Build index in Documents tab.</div>"
+        st.markdown(card("Status", "Index & settings", status_body), unsafe_allow_html=True)
+
+        if st.session_state.show_sources:
+            st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+            st.markdown(card("Sources", "Snippets used for the last answer", sources_html(st.session_state.last_sources)), unsafe_allow_html=True)
+
+if __name__ == "__main__":
+    main()
